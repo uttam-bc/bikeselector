@@ -942,6 +942,84 @@ def append_bike_to_csv(csv_path: str, row: dict) -> None:
     new_df.to_csv(csv_path, mode="a", header=header, index=False)
 
 
+def get_bike_from_csv(csv_path: str, row_id: int) -> dict | None:
+    """Get one bike row from raw CSV by index."""
+    raw = pd.read_csv(csv_path)
+    if row_id < 0 or row_id >= len(raw):
+        return None
+    row = raw.iloc[row_id]
+    result = {"row_id": int(row_id)}
+    for col in CSV_COLUMNS:
+        val = row[col]
+        if col in ("on_road_price_inr", "gst_amount_inr", "ex_showroom_inr",
+                    "factory_price_inr", "year", "overall_score"):
+            result[col] = int(val) if col != "overall_score" else float(val)
+        elif col in ("cc", "top_speed_kmh", "mileage_kmpl", "fuel_tank_liters",
+                      "gst_rate_pct", "price_increase_scenario_pct"):
+            result[col] = float(val)
+        else:
+            result[col] = val if isinstance(val, str) else str(val)
+    return result
+
+
+def update_bike_in_csv(csv_path: str, row_id: int, row: dict) -> dict:
+    """Update one bike row in the CSV by index."""
+    raw = pd.read_csv(csv_path)
+    if row_id < 0 or row_id >= len(raw):
+        raise ValueError(f"Invalid row_id: {row_id}")
+    for col in CSV_COLUMNS:
+        raw.at[row_id, col] = row[col]
+    raw.to_csv(csv_path, index=False)
+    return row
+
+
+def remove_bikes_from_csv(csv_path: str, row_ids: list[int]) -> list[dict]:
+    """Remove bikes by CSV row index. Returns removed row dicts."""
+    raw = pd.read_csv(csv_path)
+    valid_ids = sorted(
+        {int(i) for i in row_ids if 0 <= int(i) < len(raw)},
+        reverse=True,
+    )
+    if not valid_ids:
+        return []
+
+    removed_df = raw.iloc[valid_ids].copy()
+    raw = raw.drop(index=valid_ids).reset_index(drop=True)
+    raw.to_csv(csv_path, index=False)
+
+    removed = []
+    for _, row in removed_df.iterrows():
+        item = {col: row[col] for col in CSV_COLUMNS if col in row}
+        if "on_road_price_inr" in item:
+            item["on_road_price_inr"] = int(item["on_road_price_inr"])
+        removed.append(item)
+    return removed
+
+
+def bike_records_with_ids(
+    df: pd.DataFrame,
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """Return bike rows with row_id for list/delete UI."""
+    page = df.iloc[offset : offset + limit]
+    records = []
+    for idx, row in page.iterrows():
+        records.append({
+            "row_id": int(idx),
+            "brand": row["brand"],
+            "model": row["model"],
+            "cc": float(row["cc"]),
+            "year": int(row["year"]),
+            "segment": row["segment"],
+            "mileage_kmpl": float(row["mileage_kmpl"]),
+            "on_road_price_inr": int(row["on_road_price_inr"]),
+            "overall_score": float(row["overall_score"]),
+            "price_sensitivity": row["price_sensitivity"],
+        })
+    return records, len(df)
+
+
 def load_dataset_only(csv_path: str) -> pd.DataFrame:
     """Load and preprocess CSV without retraining models."""
     dataset = BikeDataset(csv_path)
