@@ -13,7 +13,10 @@ from bike_selector import (
     load_and_train,
     load_dataset_only,
     parse_bike_input,
+    get_bike_from_csv,
+    remove_bikes_from_csv,
     select_bikes_to_records,
+    update_bike_in_csv,
 )
 
 app = Flask(__name__)
@@ -48,10 +51,33 @@ def refresh_stats():
 
 
 def reload_data():
-    """Reload CSV into memory after a new bike is added."""
+    """Reload CSV into memory after dataset changes."""
     global df
     df = load_dataset_only(CSV_PATH)
     refresh_stats()
+
+
+def filter_bikes_dataframe(
+    source_df,
+    brand="",
+    segment="",
+    sensitivity="",
+    search="",
+):
+    filtered = source_df.copy()
+    if brand:
+        filtered = filtered[filtered["brand"] == brand]
+    if segment:
+        filtered = filtered[filtered["segment"] == segment]
+    if sensitivity:
+        filtered = filtered[filtered["price_sensitivity"] == sensitivity]
+    if search:
+        mask = (
+            filtered["brand"].str.lower().str.contains(search, na=False)
+            | filtered["model"].str.lower().str.contains(search, na=False)
+        )
+        filtered = filtered[mask]
+    return filtered
 
 
 @app.route("/")
@@ -166,6 +192,105 @@ def api_add_bike():
     return jsonify(comparison)
 
 
+@app.route("/manage-bikes")
+@app.route("/remove-bike")
+def manage_bikes_page():
+    return render_template(
+        "manage_bikes.html",
+        total=len(df),
+        options=form_options,
+        sens_colors=SENS_COLORS,
+        sens_order=SENS_ORDER,
+        brands=sorted(df["brand"].unique().tolist()),
+    )
+
+
+@app.route("/api/bikes/<int:row_id>", methods=["GET"])
+def api_get_bike(row_id):
+    bike = get_bike_from_csv(CSV_PATH, row_id)
+    if bike is None:
+        return jsonify({"error": "Bike not found"}), 404
+    return jsonify(bike)
+
+
+@app.route("/api/bikes/<int:row_id>", methods=["PUT"])
+def api_update_bike(row_id):
+    data = request.get_json(silent=True) or request.form
+    if get_bike_from_csv(CSV_PATH, row_id) is None:
+        return jsonify({"error": "Bike not found"}), 404
+
+    try:
+        row = parse_bike_input(data)
+    except (KeyError, TypeError, ValueError) as exc:
+        return jsonify({"error": f"Invalid input: {exc}"}), 400
+
+    if not row["brand"] or not row["model"]:
+        return jsonify({"error": "Brand and model are required"}), 400
+
+    if row["segment"] not in ("budget", "mid", "premium"):
+        return jsonify({"error": "Segment must be budget, mid, or premium"}), 400
+
+    if not row.get("price_sensitivity"):
+        features = engineer_features(row)
+        row["price_sensitivity"] = ml.predict_row(features)["prediction"]
+
+    try:
+        update_bike_in_csv(CSV_PATH, row_id, row)
+    except (OSError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 500
+
+    reload_data()
+    return jsonify({
+        "row_id": row_id,
+        "bike": row,
+        "message": f"Updated {row['brand']} {row['model']} successfully.",
+    })
+
+
+@app.route("/api/bikes/remove", methods=["POST"])
+def api_remove_bikes():
+    data = request.get_json(silent=True) or request.form
+    row_ids = data.get("row_ids") or data.get("row_id")
+
+    if row_ids is None:
+        return jsonify({"error": "row_ids required"}), 400
+
+    if not isinstance(row_ids, list):
+        row_ids = [row_ids]
+
+    try:
+        row_ids = [int(i) for i in row_ids]
+    except (TypeError, ValueError):
+        return jsonify({"error": "row_ids must be integers"}), 400
+
+    if not row_ids:
+        return jsonify({"error": "No valid rows selected"}), 400
+
+    try:
+        removed = remove_bikes_from_csv(CSV_PATH, row_ids)
+    except OSError as exc:
+        return jsonify({"error": f"Could not update CSV: {exc}"}), 500
+
+    if not removed:
+        return jsonify({"error": "No matching bikes found to remove"}), 404
+
+    reload_data()
+
+    names = [
+        f"{r['brand']} {r['model']} ({int(r['year'])})"
+        for r in removed
+    ]
+    return jsonify({
+        "removed_count": len(removed),
+        "removed": removed,
+        "total_remaining": stats["rows"],
+        "message": (
+            f"Removed {len(removed)} bike(s): {', '.join(names)}. "
+            f"{stats['rows']} bikes remaining."
+        ),
+    })
+
+
 @app.route("/bikes")
 def bikes_page():
     return render_template(
@@ -186,27 +311,31 @@ def api_bikes():
     limit = min(int(request.args.get("limit", 50)), 200)
     offset = int(request.args.get("offset", 0))
 
-    filtered = df.copy()
-    if brand:
-        filtered = filtered[filtered["brand"] == brand]
-    if segment:
-        filtered = filtered[filtered["segment"] == segment]
-    if sensitivity:
-        filtered = filtered[filtered["price_sensitivity"] == sensitivity]
-    if search:
-        mask = (
-            filtered["brand"].str.lower().str.contains(search)
-            | filtered["model"].str.lower().str.contains(search)
-        )
-        filtered = filtered[mask]
+    filtered = filter_bikes_dataframe(
+        df, brand, segment, sensitivity, search
+    )
 
     total = len(filtered)
     page = filtered.iloc[offset : offset + limit]
+    bikes = []
+    for idx, row in page.iterrows():
+        bikes.append({
+            "row_id": int(idx),
+            "brand": row["brand"],
+            "model": row["model"],
+            "cc": float(row["cc"]),
+            "year": int(row["year"]),
+            "segment": row["segment"],
+            "mileage_kmpl": float(row["mileage_kmpl"]),
+            "on_road_price_inr": int(row["on_road_price_inr"]),
+            "overall_score": float(row["overall_score"]),
+            "price_sensitivity": row["price_sensitivity"],
+        })
     return jsonify({
         "total": total,
         "offset": offset,
         "limit": limit,
-        "bikes": page.to_dict(orient="records"),
+        "bikes": bikes,
     })
 
 
